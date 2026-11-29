@@ -1,6 +1,7 @@
 #include "../include/builtin.h"
 #include "../include/alias_list.h"
 #include "../include/bg_process_list.h"
+#include "../include/process_control.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -69,9 +70,14 @@ int cmd_exit(int argc, char *argv[])
     (void)argc;
     (void)argv;
 
+    // block SIGCHLD so the handler does not walk the list while it is freed
+    sigset_t prev;
+    block_sigchld(&prev);
+
     reap_bg_processes();
 
     if (has_active_bg_process()) {
+        restore_sigmask(&prev);
         fprintf(stderr, "exit: there are background processes still running.\n");
         return -1;
     }
@@ -95,22 +101,23 @@ int cmd_fg(int argc, char *argv[])
         return -1;
     }
 
+    // block SIGCHLD: otherwise the handler could reap the process between
+    // the check below and waitpid, and waitpid would fail with ECHILD
+    sigset_t prev;
+    block_sigchld(&prev);
+
     reap_bg_processes();
 
     if (find_bg_process_by_pid((int)pid) == NULL) {
+        restore_sigmask(&prev);
         fprintf(stderr, "fg: no such background process %ld\n", pid);
         return -1;
     }
 
     remove_bg_process_by_pid((int)pid);
 
-    int status;
-    while (waitpid((pid_t)pid, &status, 0) == -1) {
-        if (errno != EINTR) {
-            perror("fg: waitpid");
-            return -1;
-        }
-    }
+    int result = wait_for_foreground((pid_t)pid);
+    restore_sigmask(&prev);
 
-    return 0;
+    return result == -1 ? -1 : 0;
 }
