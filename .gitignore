@@ -1,2 +1,7 @@
 __MACOSX
 *.o
+build/
+/myshell
+test/test_alias_list
+test/test_bg_process_list
+test/test_builtin

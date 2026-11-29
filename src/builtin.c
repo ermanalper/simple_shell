@@ -49,6 +49,11 @@ int cmd_alias(int argc, char *argv[])
     if (argc == 3) {
         const char* command = argv[1];
         const char* name = argv[2];
+        // an alias without a command would leave nothing to execute
+        if (command[strspn(command, " \t")] == '\0' || name[0] == '\0') {
+            fprintf(stderr, "alias: command and name cannot be empty\n");
+            return -1;
+        }
         return add_alias(name, command);
     }
 
@@ -115,6 +120,11 @@ int cmd_fg(int argc, char *argv[])
     }
 
     remove_bg_process_by_pid((int)pid);
+
+    // give it the keyboard first, then wake it up: a background process that
+    // tried to read from the terminal has been stopped by SIGTTIN
+    give_terminal_to((pid_t)pid);
+    kill(-(pid_t)pid, SIGCONT);
 
     int result = wait_for_foreground((pid_t)pid);
     restore_sigmask(&prev);
