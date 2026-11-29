@@ -3,8 +3,12 @@
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
+#include <limits.h>
 #include "../include/alias_list.h"
 #include "../include/builtin.h"
+#include "../include/path_resolver.h"
+#include "../include/bg_process_list.h"
+#include "../include/process_control.h"
 #define MAX_LINE 80 /* 80 chars per line, per command, should be enough. */
  
 /* The setup function below will not return any value, but it will just: read
@@ -86,12 +90,19 @@ int setup(char inputBuffer[], char *args[],int *background)
 		break;
 
 	    default :             /* some other character */
+		if (!in_quotes && inputBuffer[i] == '&'){ /* only treat '&' as background outside quotes */
+		    *background = 1;
+		    /* close the token before '&' (e.g. "ls&"), but do not add '&' itself to args */
+		    if (start != -1){
+			args[ct] = &inputBuffer[start];
+			ct++;
+		    }
+		    inputBuffer[i] = '\0';
+		    start = -1;
+		    break;
+		}
 		if (start == -1)
 		    start = i;
-                if (!in_quotes && inputBuffer[i] == '&'){ /* only treat '&' as background outside quotes */
-		    *background  = 1;
-                    inputBuffer[i-1] = '\0';
-		}
 	} /* end of switch */
      }    /* end of for */
      args[ct] = NULL; /* just in case the input line was > 80 */
@@ -138,36 +149,81 @@ static int expand_alias(char *alias_buf, size_t buf_size, char *args[], int argc
 }
 int main(void)
 {
-			setvbuf(stdout, NULL, _IONBF, 0);
-            char inputBuffer[MAX_LINE]; /*buffer to hold command entered */
-			char aliasBuffer[MAX_LINE]; /* for alias expansion */
-            int background; /* equals 1 if a command is followed by '&' */
-            char *args[MAX_LINE/2 + 1]; /*command line arguments */
-			int argc;
-            while (1){
-                        background = 0;
-                        printf("myshell: ");
-                        /*setup() calls exit() when Control-D is entered */
-                        argc = setup(inputBuffer, args, &background);
-						if (argc == 0 || args[0] == NULL) { continue; }
-            			// see if it is an alias
-            			argc = expand_alias(aliasBuffer, sizeof(aliasBuffer), args, argc, MAX_LINE/2 + 1);
-            			builtin_fn_t builtin = find_builtin_fn(args[0]);
-            			if (builtin != NULL)
-            			{
-            				//built-in function
-            				printf("builtin\n");
-            				builtin(argc, args);
-            			}
-            			else
-            			{
-            				//not a built-in function
-            			}
+	setvbuf(stdout, NULL, _IONBF, 0);
+	char inputBuffer[MAX_LINE];   /* buffer to hold command entered */
+	char aliasBuffer[MAX_LINE];   /* for alias expansion */
+	char commandBuffer[PATH_MAX]; /* full path of the command found in PATH */
+	int background;               /* equals 1 if a command is followed by '&' */
+	char *args[MAX_LINE/2 + 1];   /* command line arguments */
+	int argc;
 
-                        /** the steps are:
-                        (1) fork a child process using fork()
-                        (2) the child process will invoke execv()
-						(3) if background == 0, the parent will wait,
-                        otherwise it will invoke the setup() function again. */
-            }
+	/* reap finished background processes so that they do not become zombies */
+	if (install_sigchld_handler() == -1)
+		exit(EXIT_FAILURE);
+
+	while (1){
+		background = 0;
+		printf("myshell: ");
+		/* setup() calls exit() when Control-D is entered */
+		argc = setup(inputBuffer, args, &background);
+		if (argc == 0 || args[0] == NULL) { continue; }
+
+		// see if it is an alias
+		argc = expand_alias(aliasBuffer, sizeof(aliasBuffer), args, argc, MAX_LINE/2 + 1);
+
+		builtin_fn_t builtin = find_builtin_fn(args[0]);
+		if (builtin != NULL)
+		{
+			// built-in function: runs inside the shell, no new process
+			printf("builtin\n");
+			builtin(argc, args);
+			continue;
+		}
+
+		// not a built-in function: search the command in PATH
+		if (resolve_command_path(args[0], commandBuffer, sizeof(commandBuffer)) == -1)
+		{
+			perror(args[0]);
+			continue;
+		}
+
+		/* Block SIGCHLD before fork. Otherwise a very short child could finish
+		   and be reaped by the handler before the parent adds it to the
+		   background list, or before the parent starts waiting for it. */
+		sigset_t prev_mask;
+		block_sigchld(&prev_mask);
+
+		pid_t pid = fork();
+		if (pid < 0)
+		{
+			perror("Cannot fork");
+			restore_sigmask(&prev_mask);
+			continue;
+		}
+
+		if (pid == 0)
+		{
+			/* child: the signal mask survives execv, so unblock SIGCHLD again
+			   for the new program. Handlers are reset to default by execv. */
+			restore_sigmask(&prev_mask);
+			execv(commandBuffer, args);
+			/* execv returns only on error */
+			perror(args[0]);
+			_exit(127);
+		}
+
+		/* parent */
+		if (background)
+		{
+			/* do not wait: remember the process, the SIGCHLD handler reaps it */
+			add_bg_process(pid);
+			printf("[%d]\n", (int)pid);
+		}
+		else
+		{
+			/* foreground: wait until it terminates, then prompt again */
+			wait_for_foreground(pid);
+		}
+		restore_sigmask(&prev_mask);
+	}
 }
